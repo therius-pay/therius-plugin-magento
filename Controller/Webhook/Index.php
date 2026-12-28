@@ -25,6 +25,11 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
     /** Events that only note the order rather than changing its state. */
     private const NOOP_EVENTS = ['payment.authorized'];
 
+    /** Events that say an attempt did not go through. */
+    private const FAILURE_EVENTS = [
+        'payment.refused', 'payment.canceled', 'payment.capture_failed', 'payment.cancel_failed',
+    ];
+
     public function __construct(
         private readonly RequestInterface $request,
         private readonly RawFactory $resultRawFactory,
@@ -85,7 +90,7 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
 
         // Deliveries retry on failure and can arrive more than once for the
         // same event — skip re-applying one we've already seen.
-        $eventKey = $event . ':' . ($data['created_at'] ?? '');
+        $eventKey = $event . ':' . ($data['createdAt'] ?? $data['created_at'] ?? '');
         $payment = $order->getPayment();
         if ($payment->getAdditionalInformation('therius_last_event') === $eventKey) {
             return;
@@ -95,9 +100,19 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
             return;
         }
 
+        // Every attempt on an order shares its order code. An attempt that failed must not touch an order that
+        // another attempt paid.
+        $paymentCode = (string) ($payload['paymentCode'] ?? $payload['payment_code'] ?? '');
+        $orderPaymentCode = (string) $payment->getAdditionalInformation('therius_payment_code');
+        if (in_array($event, self::FAILURE_EVENTS, true)
+            && $paymentCode !== '' && $orderPaymentCode !== '' && $paymentCode !== $orderPaymentCode
+        ) {
+            return;
+        }
+
         switch ($event) {
             case 'payment.captured':
-                if (!in_array($order->getState(), [Order::STATE_PROCESSING, Order::STATE_COMPLETE], true)) {
+                if (!in_array($order->getState(), [Order::STATE_PROCESSING, Order::STATE_COMPLETE, Order::STATE_CLOSED], true)) {
                     $order->setState(Order::STATE_PROCESSING)->setStatus('processing');
                     $order->addCommentToStatusHistory(__('Therius: payment captured (confirmed via webhook).'));
                 }
@@ -109,6 +124,11 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
                 break;
 
             case 'payment.refunded':
+                // Sent for every refund. data.status is "refunded" only once the whole payment is.
+                if (($payload['status'] ?? 'refunded') !== 'refunded') {
+                    $order->addCommentToStatusHistory(__('Therius: partial refund (confirmed via webhook).'));
+                    break;
+                }
                 if ($order->getState() !== Order::STATE_CLOSED) {
                     $order->setState(Order::STATE_CLOSED)->setStatus('closed');
                     $order->addCommentToStatusHistory(__('Therius: payment refunded (confirmed via webhook).'));
@@ -155,16 +175,20 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
 
     /**
      * Look up the order a webhook event refers to. Prefers the stored
-     * Therius payment_code (set in Therius::applyPurchaseResult()) — matches
-     * on payload.payment_code, NOT payload.payment_id (that's an internal
+     * Therius paymentCode (set in Therius::applyPurchaseResult()) — matches
+     * on payload.paymentCode, NOT payload.paymentId (that's an internal
      * UUID we never store; see services_webhook.go, and the WooCommerce
      * reference plugin's explicit comment on this same distinction). Falls
-     * back to order_code (the increment id).
+     * back to orderCode (the increment id).
      */
     private function findOrderForWebhook(array $payload): ?Order
     {
-        if (!empty($payload['payment_code'])) {
-            $orderIds = $this->orderIdsByPaymentAdditionalInfo('therius_payment_code', $payload['payment_code']);
+        // camelCase since 2026-11; the old names are still read.
+        $paymentCode = (string) ($payload['paymentCode'] ?? $payload['payment_code'] ?? '');
+        $orderCode = (string) ($payload['orderCode'] ?? $payload['order_code'] ?? '');
+
+        if ($paymentCode !== '') {
+            $orderIds = $this->orderIdsByPaymentAdditionalInfo('therius_payment_code', $paymentCode);
             if ($orderIds) {
                 $collection = $this->orderCollectionFactory->create();
                 $collection->addFieldToFilter('entity_id', ['in' => $orderIds])->setPageSize(1);
@@ -175,9 +199,9 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
             }
         }
 
-        if (!empty($payload['order_code'])) {
+        if ($orderCode !== '') {
             $collection = $this->orderCollectionFactory->create();
-            $collection->addFieldToFilter('increment_id', $payload['order_code'])->setPageSize(1);
+            $collection->addFieldToFilter('increment_id', $orderCode)->setPageSize(1);
             $order = $collection->getFirstItem();
             if ($order && $order->getId()) {
                 return $order;
